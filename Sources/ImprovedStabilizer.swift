@@ -22,6 +22,17 @@ struct StabilizationAnalysis {
 }
 
 class ImprovedStabilizer {
+
+    private struct TrackingSample {
+        let point: CGPoint
+        let presentationTime: CMTime
+        let confidence: Float
+    }
+
+    private struct VisionCorrectionAnchor {
+        let frameIndex: Int
+        let correctionPixels: CGPoint
+    }
     
     var gpuStabilizer: GPUStabilizer?
     private let ciContext: CIContext = {
@@ -146,8 +157,8 @@ class ImprovedStabilizer {
         
         var trajectory: [(x: Float, y: Float)] = []
         var usedVisionTracking = false
+        var trackedSamples: [TrackingSample] = []
 
-        // 优先用 Vision 框架（CoreML GPU加速，快且精确）
         if trackingPoint != nil {
             progressHandler(0.05, "Vision 特征跟踪...")
             if let visionTrajectory = trackTrajectoryWithVision(
@@ -162,7 +173,8 @@ class ImprovedStabilizer {
                 frameSize: CGSize(width: width, height: height),
                 progressHandler: progressHandler
             ) {
-                trajectory = visionTrajectory.map { (x: Float($0.x), y: Float($0.y)) }
+                trackedSamples = visionTrajectory
+                trajectory = visionTrajectory.map { (x: Float($0.point.x), y: Float($0.point.y)) }
                 usedVisionTracking = true
             }
         }
@@ -266,11 +278,12 @@ class ImprovedStabilizer {
         // 有显式选中的跟踪点时，目标是把该特征拉到画面中心。
         // 否则走普通防抖：只补偿原始轨迹与平滑轨迹之间的抖动量。
         let shouldCenterTrackedFeature = trackingPoint != nil
-        let rawTrajectory = repairFrozenTrajectorySegments(trajectory)
-        let filteredTrajectory = suppressTrajectoryOutliers(rawTrajectory)
+        let rawTrajectory = trackedSamples.isEmpty ? repairFrozenTrajectorySegments(trajectory) : trajectory
+        let filteredTrajectory = trackedSamples.isEmpty ? suppressTrajectoryOutliers(rawTrajectory) : rawTrajectory
         let centerLockTrajectory = shouldCenterTrackedFeature
             ? refineCenterLockTrajectory(
                 filteredTrajectory,
+                confidences: trackedSamples.map(\.confidence),
                 fps: fps,
                 frameWidth: width,
                 frameHeight: height
@@ -291,11 +304,12 @@ class ImprovedStabilizer {
             bitrateMultiplier = 1.0
         }
         let windowSize = max(7, Int(fps * smoothFactor * 0.5 * qualityWindowMultiplier))
-        let trajectoryForSmoothing = shouldCenterTrackedFeature ? centerLockTrajectory : filteredTrajectory
-        let smoothTrajectory = smoothGPU(
-            smoothGPU(trajectoryForSmoothing, windowSize: windowSize),
-            windowSize: max(3, windowSize / 2)
-        )
+        let smoothTrajectory = shouldCenterTrackedFeature
+            ? centerLockTrajectory
+            : smoothGPU(
+                smoothGPU(filteredTrajectory, windowSize: windowSize),
+                windowSize: max(3, windowSize / 2)
+            )
         
         if debugMode {
             print("=== 轨迹调试 ===")
@@ -319,22 +333,7 @@ class ImprovedStabilizer {
             : []
         var transforms: [(x: Float, y: Float)]
         if shouldCenterTrackedFeature {
-            let centeringWindowRadius = max(
-                3,
-                min(
-                    15,
-                    Int((fps * (0.06 + smoothFactor * 0.12)).rounded(.toNearestOrEven))
-                )
-            )
-            transforms = smoothTransformSeries(
-                desiredCenterTransforms,
-                windowRadius: centeringWindowRadius
-            )
-            if debugMode {
-                print("居中模式: 使用离线对称平滑补偿")
-                print("居中平滑窗口: \(centeringWindowRadius)")
-                print("居中跟随强度: \(stabilizeStrength)")
-            }
+            transforms = desiredCenterTransforms
         } else {
             transforms = filteredTrajectory.enumerated().map { i, point in
                 let smoothX = i < smoothTrajectory.count ? smoothTrajectory[i].x : point.x
@@ -353,10 +352,8 @@ class ImprovedStabilizer {
         }
 
         // 限幅（防止突变）
-        let maxStep: Float = shouldCenterTrackedFeature
-            ? max(30.0, min(Float(max(width, height)) * 0.04, 80.0))
-            : 10.0
-        if maxStep.isFinite {
+        let maxStep: Float = 10
+        if !shouldCenterTrackedFeature {
             for i in 1..<transforms.count {
                 let dx = transforms[i].x - transforms[i-1].x
                 let dy = transforms[i].y - transforms[i-1].y
@@ -369,7 +366,7 @@ class ImprovedStabilizer {
             }
         }
 
-        if rollingShutterCompensation {
+        if rollingShutterCompensation && !shouldCenterTrackedFeature {
             let shutterWindow = max(
                 1,
                 min(
@@ -442,43 +439,17 @@ class ImprovedStabilizer {
             transforms[i].y = max(-maxTransformY, min(maxTransformY, transforms[i].y))
         }
 
-        if shouldCenterTrackedFeature, desiredCenterTransforms.count == transforms.count {
-            let residualDeadzone: Float = max(2.0, min(Float(max(width, height)) * 0.004, 6.0))
-            let residualCorrectionLimit: Float = max(8.0, min(Float(max(width, height)) * 0.018, 18.0))
-            let residualCorrectionGain: Float = 0.35
-            for i in 0..<transforms.count {
-                let residualX = desiredCenterTransforms[i].x - transforms[i].x
-                let residualY = desiredCenterTransforms[i].y - transforms[i].y
-                let limitedCorrectionX = residualCorrection(
-                    for: residualX,
-                    deadzone: residualDeadzone,
-                    gain: residualCorrectionGain,
-                    limit: residualCorrectionLimit
-                )
-                let limitedCorrectionY = residualCorrection(
-                    for: residualY,
-                    deadzone: residualDeadzone,
-                    gain: residualCorrectionGain,
-                    limit: residualCorrectionLimit
-                )
-                transforms[i].x = max(-maxTransformX, min(maxTransformX, transforms[i].x + limitedCorrectionX))
-                transforms[i].y = max(-maxTransformY, min(maxTransformY, transforms[i].y + limitedCorrectionY))
-            }
-        }
-
-        // 最终帧间增量限幅：防止遮挡恢复、跟踪突变等导致导出画面出现可见抖动尖峰。
-        // 此处作为最后一道关卡，在残差修正完成后执行，不影响居中补偿的整体走势。
-        let finalMaxDelta: Float = shouldCenterTrackedFeature
-            ? max(Float(max(width, height)) * 0.005, 6.0)
-            : max(Float(max(width, height)) * 0.003, 2.0)
-        for i in 1..<transforms.count {
-            let dx = transforms[i].x - transforms[i-1].x
-            let dy = transforms[i].y - transforms[i-1].y
-            let delta = hypot(dx, dy)
-            if delta > finalMaxDelta {
-                let scale = finalMaxDelta / delta
-                transforms[i].x = transforms[i-1].x + dx * scale
-                transforms[i].y = transforms[i-1].y + dy * scale
+        if !shouldCenterTrackedFeature {
+            let finalMaxDelta = max(Float(max(width, height)) * 0.003, 2.0)
+            for i in 1..<transforms.count {
+                let dx = transforms[i].x - transforms[i-1].x
+                let dy = transforms[i].y - transforms[i-1].y
+                let delta = hypot(dx, dy)
+                if delta > finalMaxDelta {
+                    let scale = finalMaxDelta / delta
+                    transforms[i].x = transforms[i-1].x + dx * scale
+                    transforms[i].y = transforms[i-1].y + dy * scale
+                }
             }
         }
 
@@ -658,7 +629,8 @@ class ImprovedStabilizer {
             let pts = CMSampleBufferGetPresentationTimeStamp(sample)
             guard Self.includesPresentationTime(pts, in: clipTimeRange) else { continue }
             autoreleasepool {
-                guard frameIndex < totalFrames else {
+                guard frameIndex < totalFrames,
+                      trackedSamples.isEmpty || CMTimeCompare(trackedSamples[frameIndex].presentationTime, pts) == 0 else {
                     renderFailed = true
                     return
                 }
@@ -988,143 +960,95 @@ class ImprovedStabilizer {
 
     private func refineCenterLockTrajectory(
         _ input: [(x: Float, y: Float)],
+        confidences: [Float],
         fps: Double,
-        frameWidth: Int,
-        frameHeight: Int
-    ) -> [(x: Float, y: Float)] {
-        guard input.count > 6 else { return input }
-
-        let maxDimension = Float(max(frameWidth, frameHeight))
-        let spikeThresholdPx = max(4.0, min(9.0, maxDimension * 0.0018))
-        let medianRadius = max(2, min(5, Int((fps * 0.05).rounded(.toNearestOrEven))))
-        var despiked = input
-
-        for index in 0..<input.count {
-            let lower = max(0, index - medianRadius)
-            let upper = min(input.count - 1, index + medianRadius)
-            let medianX = median(input[lower...upper].map { $0.x })
-            let medianY = median(input[lower...upper].map { $0.y })
-            let deviationPx = normalizedPixelDistance(
-                input[index],
-                (x: medianX, y: medianY),
-                frameWidth: frameWidth,
-                frameHeight: frameHeight
-            )
-
-            if deviationPx > spikeThresholdPx {
-                let excess = (deviationPx - spikeThresholdPx) / max(spikeThresholdPx, 1)
-                let weight = min(0.85, 0.35 + excess * 0.35)
-                despiked[index].x = input[index].x * (1 - weight) + medianX * weight
-                despiked[index].y = input[index].y * (1 - weight) + medianY * weight
-            }
-        }
-
-        let forward = centerLockFilterPass(
-            despiked,
-            frameWidth: frameWidth,
-            frameHeight: frameHeight
-        )
-        let backward = Array(centerLockFilterPass(
-            Array(despiked.reversed()),
-            frameWidth: frameWidth,
-            frameHeight: frameHeight
-        ).reversed())
-
-        var result = input
-        for index in 0..<result.count {
-            result[index].x = (forward[index].x + backward[index].x) * 0.5
-            result[index].y = (forward[index].y + backward[index].y) * 0.5
-        }
-
-        let startupFrames = min(result.count, max(0, Int((fps * 0.75).rounded(.toNearestOrEven))))
-        if startupFrames > 6 {
-            var earlyDeltas: [Float] = []
-            for index in 1..<startupFrames {
-                earlyDeltas.append(normalizedPixelDistance(
-                    result[index],
-                    result[index - 1],
-                    frameWidth: frameWidth,
-                    frameHeight: frameHeight
-                ))
-            }
-
-            let sortedDeltas = earlyDeltas.sorted()
-            let p90Index = min(sortedDeltas.count - 1, max(0, Int(Double(sortedDeltas.count - 1) * 0.90)))
-            let earlyP90 = sortedDeltas.isEmpty ? 0 : sortedDeltas[p90Index]
-            if earlyP90 > spikeThresholdPx * 0.9 {
-                let startupRadius = max(4, min(12, Int((fps * 0.10).rounded(.toNearestOrEven))))
-                let startupSmooth = smoothTransformSeries(result, windowRadius: startupRadius)
-                for index in 0..<startupFrames {
-                    let t = Float(index) / Float(max(startupFrames - 1, 1))
-                    let weight = 0.35 * (1 - t) * (1 - t)
-                    result[index].x = result[index].x * (1 - weight) + startupSmooth[index].x * weight
-                    result[index].y = result[index].y * (1 - weight) + startupSmooth[index].y * weight
-                }
-            }
-        }
-
-        return result
-    }
-
-    private func centerLockFilterPass(
-        _ input: [(x: Float, y: Float)],
         frameWidth: Int,
         frameHeight: Int
     ) -> [(x: Float, y: Float)] {
         guard input.count > 2 else { return input }
 
-        let maxDimension = Float(max(frameWidth, frameHeight))
-        let softResidualPx = max(3.0, min(8.0, maxDimension * 0.0016))
-        let hardResidualPx = max(8.0, min(20.0, maxDimension * 0.0040))
-        var result = input
-        var velocity = (
-            x: input[1].x - input[0].x,
-            y: input[1].y - input[0].y
-        )
+        let confidence = confidences.count == input.count
+            ? confidences.map { max(0, min(1, $0)) }
+            : [Float](repeating: 1, count: input.count)
+        // Confidence penalties from template disagreement are advisory: scale
+        // and rotation can change the reference patch while region flow remains
+        // geometrically accurate. Only hard failures are interpolated outright.
+        var needsRepair = confidence.map { $0 < 0.10 }
 
-        for index in 1..<input.count {
-            let predicted = (
-                x: result[index - 1].x + velocity.x,
-                y: result[index - 1].y + velocity.y
+        // Only reject a geometric spike when its own measurement is weak.
+        // A high-confidence one-frame movement may be real camera shake and must
+        // remain in the trajectory so the renderer can cancel it.
+        for index in 1..<(input.count - 1) where confidence[index] < 0.12 {
+            let expected = (
+                x: (input[index - 1].x + input[index + 1].x) * 0.5,
+                y: (input[index - 1].y + input[index + 1].y) * 0.5
             )
-            let residual = (
-                x: input[index].x - predicted.x,
-                y: input[index].y - predicted.y
-            )
-            let residualPx = normalizedPixelDistance(
+            let residual = normalizedPixelDistance(
                 input[index],
-                predicted,
+                expected,
                 frameWidth: frameWidth,
                 frameHeight: frameHeight
             )
-
-            let gain: Float
-            let velocityAlpha: Float
-            if residualPx <= softResidualPx {
-                gain = 0.82
-                velocityAlpha = 0.32
-            } else if residualPx <= hardResidualPx {
-                gain = 0.50
-                velocityAlpha = 0.18
-            } else {
-                gain = 0.25
-                velocityAlpha = 0.10
-            }
-
-            result[index] = clampNormalizedPoint((
-                x: predicted.x + residual.x * gain,
-                y: predicted.y + residual.y * gain
-            ))
-
-            let measuredVelocity = (
-                x: result[index].x - result[index - 1].x,
-                y: result[index].y - result[index - 1].y
+            let neighborSpan = normalizedPixelDistance(
+                input[index - 1],
+                input[index + 1],
+                frameWidth: frameWidth,
+                frameHeight: frameHeight
             )
-            velocity.x = velocity.x * (1 - velocityAlpha) + measuredVelocity.x * velocityAlpha
-            velocity.y = velocity.y * (1 - velocityAlpha) + measuredVelocity.y * velocityAlpha
+            let threshold = max(3.0, min(18.0, 3.0 + neighborSpan * 0.35))
+            if confidence[index - 1] >= 0.45,
+               confidence[index + 1] >= 0.45,
+               residual > threshold {
+                needsRepair[index] = true
+            }
         }
 
-        return result
+        var result = input
+        var repairedFrames = 0
+        var index = 0
+        let longGapFrames = max(2, Int((fps * 1.5).rounded(.toNearestOrEven)))
+        while index < result.count {
+            guard needsRepair[index] else {
+                index += 1
+                continue
+            }
+
+            let runStart = index
+            while index + 1 < result.count, needsRepair[index + 1] {
+                index += 1
+            }
+            let runEnd = index
+            let before = runStart > 0 ? runStart - 1 : nil
+            let after = runEnd + 1 < result.count ? runEnd + 1 : nil
+
+            if let before, let after {
+                let span = Float(after - before)
+                for frame in runStart...runEnd {
+                    let t = Float(frame - before) / span
+                    result[frame].x = result[before].x + (result[after].x - result[before].x) * t
+                    result[frame].y = result[before].y + (result[after].y - result[before].y) * t
+                }
+            } else if let before {
+                for frame in runStart...runEnd {
+                    result[frame] = result[before]
+                }
+            } else if let after {
+                for frame in runStart...runEnd {
+                    result[frame] = result[after]
+                }
+            }
+
+            repairedFrames += runEnd - runStart + 1
+            if debugMode, runEnd - runStart + 1 >= longGapFrames {
+                print("跟踪低置信长缺口: 帧 \(runStart)...\(runEnd)，使用锚点插值")
+            }
+            index += 1
+        }
+
+        if debugMode, repairedFrames > 0 {
+            print("低置信轨迹修复: \(repairedFrames)/\(input.count) 帧")
+        }
+        return result.map(clampNormalizedPoint)
     }
 
     private func normalizedPixelDistance(
@@ -1167,7 +1091,9 @@ class ImprovedStabilizer {
         guard transforms.count > 1, strength < 1 else { return transforms }
 
         // 首帧直接居中。目标移动后，最低强度每 0.25 秒消除一半跟随误差。
-        let halfLife = 0.25 * (1 - strength)
+        // A high-strength lock must not trail a fast push-in by several frames.
+        let softness = 1 - strength
+        let halfLife = 0.25 * softness * softness
         let blend = Float(-expm1(-log(2.0) / (fps * halfLife)))
         for i in 1..<transforms.count {
             let previous = transforms[i - 1]
@@ -1205,22 +1131,6 @@ class ImprovedStabilizer {
         }
 
         return result
-    }
-
-    private func residualCorrection(
-        for residual: Float,
-        deadzone: Float,
-        gain: Float,
-        limit: Float
-    ) -> Float {
-        let magnitude = abs(residual)
-        guard magnitude > deadzone else {
-            return 0
-        }
-
-        let signedResidual = residual > 0 ? 1.0 as Float : -1.0 as Float
-        let effectiveMagnitude = (magnitude - deadzone) * gain
-        return signedResidual * min(limit, effectiveMagnitude)
     }
 
     private func robustPadding(
@@ -2300,6 +2210,48 @@ class ImprovedStabilizer {
         return GrayscaleFrame(width: scaledWidth, height: scaledHeight, pixels: pixels)
     }
 
+    private func updatedTrackingRegion(
+        current: CGSize,
+        observed: CGSize,
+        initial: CGSize,
+        frameSize: CGSize
+    ) -> CGSize {
+        guard initial.width > 0, initial.height > 0 else { return current }
+
+        let minimumScale = max(
+            0.08,
+            max(32 / initial.width, 32 / initial.height)
+        )
+        let maximumScale = max(
+            minimumScale,
+            min(
+                8,
+                min(
+                    frameSize.width * 0.45 / initial.width,
+                    frameSize.height * 0.45 / initial.height
+                )
+            )
+        )
+        let currentScale = min(
+            current.width / initial.width,
+            current.height / initial.height
+        )
+        // Preserve the user's box aspect ratio. Vision occasionally stretches
+        // one axis onto nearby bodywork even while the selected feature remains
+        // circular; the common scale is safer than independent width/height.
+        let observedScale = min(
+            observed.width / initial.width,
+            observed.height / initial.height
+        )
+        let validScale = max(minimumScale, min(maximumScale, observedScale))
+        let rateLimitedScale = max(
+            currentScale * 0.92,
+            min(currentScale * 1.08, validScale)
+        )
+        let scale = currentScale * 0.76 + rateLimitedScale * 0.24
+        return CGSize(width: initial.width * scale, height: initial.height * scale)
+    }
+
     private func trackTrajectoryWithVision(
         asset: AVAsset,
         videoTrack: AVAssetTrack,
@@ -2311,293 +2263,593 @@ class ImprovedStabilizer {
         trackingBoxSize: CGSize,
         frameSize: CGSize,
         progressHandler: @escaping (Double, String) -> Void
-    ) -> [CGPoint]? {
-        guard let reader = try? AVAssetReader(asset: asset) else {
-            return nil
-        }
-        
+    ) -> [TrackingSample]? {
+        guard let reader = try? AVAssetReader(asset: asset) else { return nil }
+
         let output = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: settings)
         guard reader.canAdd(output) else { return nil }
         reader.add(output)
         reader.timeRange = clipTimeRange
         guard reader.startReading() else { return nil }
-        defer {
-            if reader.status == .reading { reader.cancelReading() }
-        }
-        
-        // 小框保底：Vision 需要足够大的区域才能稳定跟踪（特别是旋转时）
-        let minNormalizedDim: CGFloat = 0.06
-        let normalizedBoxWidth = min(0.6, max(minNormalizedDim, trackingBoxSize.width / frameSize.width))
-        let normalizedBoxHeight = min(0.6, max(minNormalizedDim, trackingBoxSize.height / frameSize.height))
-        let normalizedCenterX = initialPoint.x / frameSize.width
-        let normalizedCenterY = initialPoint.y / frameSize.height
-        
-        let initialRect = CGRect(
-            x: max(0, min(1 - normalizedBoxWidth, normalizedCenterX - normalizedBoxWidth / 2)),
-            y: max(0, min(1 - normalizedBoxHeight, 1 - normalizedCenterY - normalizedBoxHeight / 2)),
-            width: normalizedBoxWidth,
-            height: normalizedBoxHeight
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        let minNormalizedDimension: CGFloat = 0.025
+        let normalizedBoxWidth = min(
+            0.6,
+            max(minNormalizedDimension, trackingBoxSize.width / frameSize.width)
         )
-        
+        let normalizedBoxHeight = min(
+            0.6,
+            max(minNormalizedDimension, trackingBoxSize.height / frameSize.height)
+        )
+        let initialNormalizedPoint = CGPoint(
+            x: initialPoint.x / frameSize.width,
+            y: initialPoint.y / frameSize.height
+        )
+        let initialRect = makeTrackingRect(
+            around: initialNormalizedPoint,
+            width: normalizedBoxWidth,
+            height: normalizedBoxHeight,
+            fallback: CGRect(
+                x: max(0, initialNormalizedPoint.x - normalizedBoxWidth / 2),
+                y: max(0, 1 - initialNormalizedPoint.y - normalizedBoxHeight / 2),
+                width: normalizedBoxWidth,
+                height: normalizedBoxHeight
+            )
+        )
+
         let gpuTracker = GPUStabilizer()
-        var request: VNTrackObjectRequest?
+        gpuTracker?.debugMode = debugMode
+        gpuTracker?.configureTrackingRegion(
+            width: trackingBoxSize.width,
+            height: trackingBoxSize.height
+        )
+        gpuTracker?.currentPoint = SIMD2<Float>(
+            Float(initialNormalizedPoint.x),
+            Float(initialNormalizedPoint.y)
+        )
+        gpuTracker?.lastGoodPoint = gpuTracker?.currentPoint ?? .zero
+
         let sequenceHandler = VNSequenceRequestHandler()
-        var trajectory: [CGPoint] = []
-        var lastPoint = CGPoint(x: normalizedCenterX, y: normalizedCenterY)
-        var previousPoint = lastPoint
-        var velocity = CGPoint.zero
-        var lastBoundingBox = initialRect
-        var lostFrames = 0
-        var disagreementFrames = 0
-        var visionFallbackFramesRemaining = 0
-        var visionErrorStreak = 0
-        var visionPermanentlyDisabled = false
-        var frameCount = 0
-        let totalFrames = Int(clipDuration * fps)
-        let visionProgressInterval = max(1, totalFrames / 120)
+        var visionRequest: VNTrackObjectRequest? = makeVisionTrackingRequest(
+            observation: VNDetectedObjectObservation(boundingBox: initialRect)
+        )
+        // Vision, Metal and the selection use the same unrotated pixel-buffer space.
+        var visionDisabled = false
+        var visionErrorCount = 0
         var previousTexture: MTLTexture?
-        
-        var trackingFailed = false
-        while !trackingFailed, let sample = output.copyNextSampleBuffer() {
-            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-            guard Self.includesPresentationTime(pts, in: clipTimeRange) else { continue }
+        var lastPoint = initialNormalizedPoint
+        var adaptiveTrackingRegion = trackingBoxSize
+        var previousVisionPoint: CGPoint?
+        var recentVisionVelocities: [CGPoint] = []
+        var visionFeatureOffsetInBox = CGPoint.zero
+        var pendingVisionFeaturePoint: CGPoint?
+        var visionPrimaryAfterRecovery = false
+        var visionPrimaryNeedsGPUReanchor = false
+        var frozenVisionFrames = 0
+        var stableVisionFrames = 0
+        var visionFlowDivergenceFrames = 0
+        var pendingVisionRecovery: [(frameIndex: Int, point: CGPoint)] = []
+        var pendingVisionFreezeFrames: [Int] = []
+        var lowFlowStreak = 0
+        var samples: [TrackingSample] = []
+        var visionCorrectionAnchors: [VisionCorrectionAnchor] = [
+            VisionCorrectionAnchor(frameIndex: 0, correctionPixels: .zero)
+        ]
+        var frameCount = 0
+        let totalFrames = max(1, Int(clipDuration * fps))
+        let progressInterval = max(1, totalFrames / 120)
+
+        var failed = false
+        while !failed, let sampleBuffer = output.copyNextSampleBuffer() {
             autoreleasepool {
-                guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else {
-                    trackingFailed = true
+                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                guard Self.includesPresentationTime(pts, in: clipTimeRange) else { return }
+                guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+                    failed = true
                     return
                 }
-                let currentTexture = gpuTracker?.createTexture(from: pixelBuffer)
-                var gpuPoint: CGPoint?
-                if let gpuTracker, let prevTexture = previousTexture, let currentTexture {
-                    let tracked = gpuTracker.trackWithRecovery(
-                        prev: prevTexture,
-                        curr: currentTexture,
-                        centerPoint: SIMD2<Float>(Float(lastPoint.x), Float(lastPoint.y))
-                    )
-                    gpuPoint = CGPoint(x: CGFloat(tracked.x), y: CGFloat(tracked.y))
-                } else if let gpuTracker, currentTexture != nil {
-                    gpuTracker.currentPoint = SIMD2<Float>(Float(lastPoint.x), Float(lastPoint.y))
-                    gpuTracker.lastGoodPoint = gpuTracker.currentPoint
-                    gpuPoint = lastPoint
-                }
-                
-                let shouldAttemptVision =
-                    !visionPermanentlyDisabled &&
-                    (visionFallbackFramesRemaining <= 0 || frameCount % 6 == 0)
-                if visionFallbackFramesRemaining > 0 {
-                    visionFallbackFramesRemaining -= 1
-                }
 
-                if !shouldAttemptVision {
-                    if let gpuPoint {
-                        previousPoint = lastPoint
-                        lastPoint = gpuPoint
-                        lastBoundingBox = makeTrackingRect(
-                            around: lastPoint,
-                            width: normalizedBoxWidth,
-                            height: normalizedBoxHeight,
-                            fallback: lastBoundingBox
+                let currentTexture = gpuTracker?.createTexture(from: pixelBuffer)
+                var flowEstimate: GPUStabilizer.TrackEstimate?
+                if let gpuTracker, let currentTexture {
+                    if let previousTexture {
+                        flowEstimate = gpuTracker.trackWithRecoveryEstimate(
+                            prev: previousTexture,
+                            curr: currentTexture,
+                            centerPoint: SIMD2<Float>(Float(lastPoint.x), Float(lastPoint.y))
                         )
-                        velocity = CGPoint(
-                            x: lastPoint.x - previousPoint.x,
-                            y: lastPoint.y - previousPoint.y
+                    } else {
+                        gpuTracker.reanchor(
+                            to: currentTexture,
+                            at: SIMD2<Float>(Float(lastPoint.x), Float(lastPoint.y))
                         )
                     }
-                } else {
-                    do {
-                        if request == nil {
-                            request = makeVisionTrackingRequest(observation: VNDetectedObjectObservation(boundingBox: lastBoundingBox))
-                        }
-                        
-                        guard let activeRequest = request else { return }
-                        // Selections, GPU points, and compensation all use the raw buffer's
-                        // coordinates. Display orientation is applied only to the exported track.
-                        try sequenceHandler.perform([activeRequest], on: pixelBuffer, orientation: .up)
-                        
-                        if let observation = activeRequest.results?.first as? VNDetectedObjectObservation,
-                           observation.confidence > 0.08 {
-                            let rect = observation.boundingBox
-                            let visionPoint = CGPoint(
-                                x: rect.midX,
-                                y: 1 - rect.midY
-                            )
-                            // 始终用 Vision 返回的原始 observation 作为下一帧输入，
-                            // 避免创建新的 VNDetectedObjectObservation 导致 tracker 泄漏
-                            activeRequest.inputObservation = observation
-                            lastBoundingBox = rect
+                }
 
-                            let selectedPoint: CGPoint
-                            if let gpuPoint {
-                                let disagreement = hypot(visionPoint.x - gpuPoint.x, visionPoint.y - gpuPoint.y)
-                                if disagreement > 0.10 {
-                                    disagreementFrames += 1
-                                    selectedPoint = gpuPoint
-                                } else {
-                                    disagreementFrames = max(0, disagreementFrames - 1)
-                                    let visionWeight: CGFloat = disagreement < 0.02 ? 0.35 : 0.55
-                                    selectedPoint = CGPoint(
-                                        x: gpuPoint.x * (1 - visionWeight) + visionPoint.x * visionWeight,
-                                        y: gpuPoint.y * (1 - visionWeight) + visionPoint.y * visionWeight
+                var visionPoint: CGPoint?
+                var visionConfidence: Float = 0
+                var observedTrackingRegion: CGSize?
+                if !visionDisabled, let request = visionRequest {
+                    do {
+                        try sequenceHandler.perform(
+                            [request],
+                            on: pixelBuffer,
+                            orientation: .up
+                        )
+                        if let observation = request.results?.first as? VNDetectedObjectObservation,
+                           observation.confidence >= 0.12 {
+                            let candidatePoint = CGPoint(
+                                x: observation.boundingBox.midX,
+                                y: 1 - observation.boundingBox.midY
+                            )
+                            let visionMotionPixels = previousVisionPoint.map {
+                                hypot(
+                                    (candidatePoint.x - $0.x) * frameSize.width,
+                                    (candidatePoint.y - $0.y) * frameSize.height
+                                )
+                            } ?? .greatestFiniteMagnitude
+                            if let previousVisionPoint, visionMotionPixels > 0.10 {
+                                recentVisionVelocities.append(CGPoint(
+                                    x: candidatePoint.x - previousVisionPoint.x,
+                                    y: candidatePoint.y - previousVisionPoint.y
+                                ))
+                                if recentVisionVelocities.count > 6 {
+                                    recentVisionVelocities.removeFirst()
+                                }
+                            }
+                            let flowMotionPixels = flowEstimate.map {
+                                hypot(
+                                    (CGFloat($0.point.x) - lastPoint.x) * frameSize.width,
+                                    (CGFloat($0.point.y) - lastPoint.y) * frameSize.height
+                                )
+                            } ?? 0
+
+                            if visionMotionPixels <= 0.10, flowMotionPixels >= 1.5 {
+                                frozenVisionFrames += 1
+                            } else {
+                                frozenVisionFrames = 0
+                            }
+
+                            if frozenVisionFrames >= 3 {
+                                let previousRepairCount = max(0, frozenVisionFrames - 1)
+                                let firstRepairIndex = max(0, samples.count - previousRepairCount)
+                                pendingVisionFreezeFrames = Array(firstRepairIndex...frameCount)
+                                let predictionFrames = CGFloat(frozenVisionFrames)
+                                let velocityX = CGFloat(median(recentVisionVelocities.map { Float($0.x) }))
+                                let velocityY = CGFloat(median(recentVisionVelocities.map { Float($0.y) }))
+                                let predictedVisionPoint = previousVisionPoint.map { previous -> CGPoint in
+                                    return CGPoint(
+                                        x: max(0, min(1, previous.x + velocityX * predictionFrames)),
+                                        y: max(0, min(1, previous.y + velocityY * predictionFrames))
                                     )
                                 }
+                                let recoveryPoint = predictedVisionPoint ?? flowEstimate.map {
+                                    CGPoint(x: CGFloat($0.point.x), y: CGFloat($0.point.y))
+                                } ?? lastPoint
+                                let recoveryWidth = min(
+                                    0.6,
+                                    max(minNormalizedDimension, adaptiveTrackingRegion.width / frameSize.width)
+                                )
+                                let recoveryHeight = min(
+                                    0.6,
+                                    max(minNormalizedDimension, adaptiveTrackingRegion.height / frameSize.height)
+                                )
+                                let recoveryRect = makeTrackingRect(
+                                    around: recoveryPoint,
+                                    width: recoveryWidth,
+                                    height: recoveryHeight,
+                                    fallback: initialRect
+                                )
+                                visionRequest = makeVisionTrackingRequest(
+                                    observation: VNDetectedObjectObservation(boundingBox: recoveryRect)
+                                )
+                                pendingVisionFeaturePoint = CGPoint(
+                                    x: max(0, min(1, recoveryPoint.x + velocityX * 2)),
+                                    y: max(0, min(1, recoveryPoint.y + velocityY * 2))
+                                )
+                                visionFeatureOffsetInBox = .zero
+                                visionPrimaryAfterRecovery = false
+                                visionPrimaryNeedsGPUReanchor = false
+                                previousVisionPoint = nil
+                                recentVisionVelocities.removeAll(keepingCapacity: true)
+                                frozenVisionFrames = 0
+                                stableVisionFrames = 0
+                                visionFlowDivergenceFrames = 0
+                                pendingVisionRecovery.removeAll(keepingCapacity: true)
+                                if debugMode {
+                                    print("Vision 冻结，已在第 \(frameCount) 帧重新捕获")
+                                }
                             } else {
-                                disagreementFrames = 0
-                                selectedPoint = visionPoint
-                            }
-
-                            previousPoint = lastPoint
-                            lastPoint = selectedPoint
-                            velocity = CGPoint(
-                                x: lastPoint.x - previousPoint.x,
-                                y: lastPoint.y - previousPoint.y
-                            )
-                            lostFrames = 0
-                            visionErrorStreak = 0
-                            if disagreementFrames >= 5, gpuPoint != nil {
-                                visionFallbackFramesRemaining = max(visionFallbackFramesRemaining, 12)
-                                if debugMode {
-                                    print("Vision mismatched repeatedly, temporarily favoring GPU continuation.")
+                                request.inputObservation = observation
+                                let observedRegion = CGSize(
+                                    width: observation.boundingBox.width * frameSize.width,
+                                    height: observation.boundingBox.height * frameSize.height
+                                )
+                                if let expectedPoint = pendingVisionFeaturePoint,
+                                   observedRegion.width > 1,
+                                   observedRegion.height > 1 {
+                                    visionFeatureOffsetInBox = CGPoint(
+                                        x: max(
+                                            -0.35,
+                                            min(
+                                                0.35,
+                                                (expectedPoint.x - candidatePoint.x) * frameSize.width /
+                                                    observedRegion.width
+                                            )
+                                        ),
+                                        y: max(
+                                            -0.35,
+                                            min(
+                                                0.35,
+                                                (expectedPoint.y - candidatePoint.y) * frameSize.height /
+                                                    observedRegion.height
+                                            )
+                                        )
+                                    )
+                                    let recoveryOffsetMagnitude = hypot(
+                                        visionFeatureOffsetInBox.x,
+                                        visionFeatureOffsetInBox.y
+                                    )
+                                    let recoveryTrusted =
+                                        abs(visionFeatureOffsetInBox.x) <= 0.12 &&
+                                        abs(visionFeatureOffsetInBox.y) <= 0.12 &&
+                                        recoveryOffsetMagnitude <= 0.14
+                                    visionCorrectionAnchors.removeAll {
+                                        pendingVisionFreezeFrames.contains($0.frameIndex)
+                                    }
+                                    if recoveryTrusted {
+                                        for repairIndex in pendingVisionFreezeFrames
+                                            where repairIndex < samples.count {
+                                            let previous = samples[repairIndex]
+                                            samples[repairIndex] = TrackingSample(
+                                                point: previous.point,
+                                                presentationTime: previous.presentationTime,
+                                                confidence: 0
+                                            )
+                                        }
+                                        visionPrimaryAfterRecovery = true
+                                        visionPrimaryNeedsGPUReanchor = true
+                                    } else {
+                                        visionPrimaryAfterRecovery = false
+                                        visionPrimaryNeedsGPUReanchor = false
+                                        visionDisabled = true
+                                        visionRequest = nil
+                                    }
+                                    pendingVisionFreezeFrames.removeAll(keepingCapacity: true)
+                                    pendingVisionFeaturePoint = nil
+                                    if debugMode {
+                                        print(String(
+                                            format: "Vision 框内特征偏移: (%.3f, %.3f) %@",
+                                            visionFeatureOffsetInBox.x,
+                                            visionFeatureOffsetInBox.y,
+                                            recoveryTrusted ? "通过" : "拒绝"
+                                        ))
+                                    }
                                 }
-                            }
-                        } else {
-                            lostFrames += 1
-                            if let gpuPoint {
-                                previousPoint = lastPoint
-                                lastPoint = gpuPoint
-                                velocity = CGPoint(
-                                    x: lastPoint.x - previousPoint.x,
-                                    y: lastPoint.y - previousPoint.y
-                                )
-                            }
-                            // 低置信时也不创建新 observation，保留上一帧的 observation 让 Vision 继续搜索
-                            let velocityDecay = min(CGFloat(lostFrames) * 0.18, 0.85)
-                            velocity.x *= (1 - velocityDecay)
-                            velocity.y *= (1 - velocityDecay)
-                            if debugMode, lostFrames == 1 {
-                                print("Vision tracking lost, trying predicted reacquisition...")
-                            }
-                            if lostFrames >= 20, gpuPoint != nil {
-                                // 长期丢失：重新初始化 Vision tracker，用当前 GPU 估计的位置
-                                let expandedWidth = min(0.5, normalizedBoxWidth * 1.5)
-                                let expandedHeight = min(0.5, normalizedBoxHeight * 1.5)
-                                lastBoundingBox = makeTrackingRect(
-                                    around: lastPoint,
-                                    width: expandedWidth,
-                                    height: expandedHeight,
-                                    fallback: lastBoundingBox
-                                )
-                                if debugMode {
-                                    print("Vision lost \(lostFrames) frames — reinitializing tracker with expanded box \(expandedWidth)x\(expandedHeight) at \(lastPoint)")
-                                }
-                                request = makeVisionTrackingRequest(
-                                    observation: VNDetectedObjectObservation(boundingBox: lastBoundingBox)
-                                )
-                                lostFrames = 0
-                                visionFallbackFramesRemaining = max(visionFallbackFramesRemaining, 6)
-                            } else if lostFrames >= 10, gpuPoint != nil {
-                                visionFallbackFramesRemaining = max(visionFallbackFramesRemaining, 12)
-                                if debugMode {
-                                    print("Vision lost too long, temporarily favoring GPU continuation.")
+                                if !visionDisabled {
+                                    visionPoint = CGPoint(
+                                        x: max(
+                                            0,
+                                            min(
+                                                1,
+                                                candidatePoint.x + visionFeatureOffsetInBox.x *
+                                                    observedRegion.width / frameSize.width
+                                            )
+                                        ),
+                                        y: max(
+                                            0,
+                                            min(
+                                                1,
+                                                candidatePoint.y + visionFeatureOffsetInBox.y *
+                                                    observedRegion.height / frameSize.height
+                                            )
+                                        )
+                                    )
+                                    observedTrackingRegion = observedRegion
+                                    visionConfidence = observation.confidence
+                                    visionErrorCount = 0
+                                    previousVisionPoint = candidatePoint
+                                    stableVisionFrames += 1
+                                } else {
+                                    previousVisionPoint = nil
+                                    stableVisionFrames = 0
                                 }
                             }
                         }
                     } catch {
-                        visionErrorStreak += 1
-                        let nsError = error as NSError
-                        let trackerLimitHit =
-                            nsError.domain == "com.apple.Vision" &&
-                            nsError.code == 9 &&
-                            error.localizedDescription.localizedCaseInsensitiveContains("Exceeded maximum allowed number of Trackers")
-                        let boundingBoxError =
-                            error.localizedDescription.localizedCaseInsensitiveContains("unexpected tracked object bounding box size") ||
-                            error.localizedDescription.localizedCaseInsensitiveContains("bounding box")
-                        if trackerLimitHit {
-                            visionPermanentlyDisabled = true
-                            visionFallbackFramesRemaining = Int.max / 4
-                            request = nil
-                        } else if boundingBoxError && visionErrorStreak >= 2 {
-                            // bounding box 尺寸异常：旧 tracker 已经失效，
-                            // 用当前 lastPoint 重建一个更大的搜索框重新初始化
-                            let expandedWidth = min(0.5, normalizedBoxWidth * 1.5)
-                            let expandedHeight = min(0.5, normalizedBoxHeight * 1.5)
-                            lastBoundingBox = makeTrackingRect(
-                                around: lastPoint,
-                                width: expandedWidth,
-                                height: expandedHeight,
-                                fallback: lastBoundingBox
-                            )
-                            request = makeVisionTrackingRequest(
-                                observation: VNDetectedObjectObservation(boundingBox: lastBoundingBox)
-                            )
-                            visionErrorStreak = 0
-                            visionFallbackFramesRemaining = max(visionFallbackFramesRemaining, 6)
-                            if debugMode {
-                                print("Vision bounding box error — reinitializing tracker with expanded box \(expandedWidth)x\(expandedHeight) at \(lastPoint)")
-                            }
-                        } else {
-                            // 不要销毁 request，只暂时回退到 GPU；
-                            // 销毁 request 会导致下次创建新 tracker 泄漏资源
-                            visionFallbackFramesRemaining = max(visionFallbackFramesRemaining, visionErrorStreak >= 3 ? 90 : 30)
-                        }
-                        if let gpuPoint {
-                            previousPoint = lastPoint
-                            lastPoint = gpuPoint
-                            velocity = CGPoint(
-                                x: lastPoint.x - previousPoint.x,
-                                y: lastPoint.y - previousPoint.y
-                            )
-                        }
+                        visionErrorCount += 1
                         if debugMode {
-                            if trackerLimitHit {
-                                print("Vision tracker resource limit hit, switching to GPU-only continuation.")
-                            }
-                            print("Vision tracking error [\(visionErrorStreak)]: \(error)")
+                            print("Vision 校验失败 [\(visionErrorCount)]: \(error)")
+                        }
+                        if visionErrorCount >= 2 {
+                            visionDisabled = true
+                            visionRequest = nil
                         }
                     }
                 }
 
-                if shouldAttemptVision == false {
-                    disagreementFrames = 0
+                if let observedTrackingRegion, let gpuTracker {
+                    adaptiveTrackingRegion = updatedTrackingRegion(
+                        current: adaptiveTrackingRegion,
+                        observed: observedTrackingRegion,
+                        initial: trackingBoxSize,
+                        frameSize: frameSize
+                    )
+                    gpuTracker.configureTrackingRegion(
+                        width: adaptiveTrackingRegion.width,
+                        height: adaptiveTrackingRegion.height
+                    )
+                    if debugMode, frameCount % max(progressInterval * 10, 1) == 0 {
+                        print(String(
+                            format: "自适应跟踪框: %.1fx%.1f",
+                            adaptiveTrackingRegion.width,
+                            adaptiveTrackingRegion.height
+                        ))
+                    }
                 }
-                
-                trajectory.append(lastPoint)
+
+                var selectedPoint = lastPoint
+                var selectedConfidence: Float = frameCount == 0 ? 1 : 0
+                if let flowEstimate {
+                    let flowPoint = CGPoint(
+                        x: CGFloat(flowEstimate.point.x),
+                        y: CGFloat(flowEstimate.point.y)
+                    )
+                    if flowEstimate.regionFlowConfidence >= 0.30 {
+                        // Region flow is the sole primary source. Vision is not
+                        // blended frame by frame because its box center is a
+                        // different geometric measurement.
+                        selectedPoint = flowPoint
+                        selectedConfidence = flowEstimate.regionFlowConfidence
+                        lowFlowStreak = 0
+                    } else {
+                        lowFlowStreak += 1
+                        if let visionPoint, let gpuTracker {
+                            let disagreementPixels = hypot(
+                                (visionPoint.x - flowPoint.x) * frameSize.width,
+                                (visionPoint.y - flowPoint.y) * frameSize.height
+                            )
+                            let baseRecoveryDistance = max(
+                                16,
+                                min(max(trackingBoxSize.width, trackingBoxSize.height) * 0.75, 140)
+                            )
+                            let recoveryDistance = baseRecoveryDistance + CGFloat(min(lowFlowStreak, 8) * 4)
+                            if visionConfidence >= 0.25, disagreementPixels <= recoveryDistance {
+                                selectedPoint = visionPoint
+                                // Vision supplied a measured position, not a
+                                // missing frame. Keep it above the hard-failure
+                                // threshold so exact motion is not discarded.
+                                selectedConfidence = min(
+                                    0.24,
+                                    max(0.12, visionConfidence * 0.25)
+                                )
+                                gpuTracker.relocatePreservingTemplate(
+                                    to: SIMD2<Float>(Float(visionPoint.x), Float(visionPoint.y))
+                                )
+                                lowFlowStreak = 0
+                            } else {
+                                selectedPoint = flowPoint
+                                selectedConfidence = flowEstimate.confidence
+                            }
+                        } else {
+                            selectedPoint = flowPoint
+                            selectedConfidence = flowEstimate.confidence
+                        }
+                    }
+                } else if let visionPoint {
+                    selectedPoint = visionPoint
+                    selectedConfidence = frameCount == 0
+                        ? 1
+                        : min(0.24, max(0.12, visionConfidence * 0.25))
+                }
+
+                if visionPrimaryAfterRecovery,
+                   let visionPoint,
+                   visionConfidence >= 0.25 {
+                    selectedPoint = visionPoint
+                    selectedConfidence = max(0.35, min(0.70, visionConfidence))
+                    if visionPrimaryNeedsGPUReanchor,
+                       let gpuTracker,
+                       let currentTexture {
+                        gpuTracker.reanchor(
+                            to: currentTexture,
+                            at: SIMD2<Float>(Float(visionPoint.x), Float(visionPoint.y))
+                        )
+                        visionPrimaryNeedsGPUReanchor = false
+                        if debugMode {
+                            print("Vision 重捕获完成，切换为校准后的单一主源")
+                        }
+                    }
+                }
+
+                if let visionPoint,
+                   let gpuTracker,
+                   let currentTexture,
+                   visionConfidence >= 0.35,
+                   stableVisionFrames >= 5,
+                   flowEstimate != nil {
+                    let disagreementPixels = hypot(
+                        (visionPoint.x - selectedPoint.x) * frameSize.width,
+                        (visionPoint.y - selectedPoint.y) * frameSize.height
+                    )
+                    let reanchorDistance = max(
+                        20,
+                        min(
+                            min(adaptiveTrackingRegion.width, adaptiveTrackingRegion.height) * 0.18,
+                            36
+                        )
+                    )
+                    if disagreementPixels > reanchorDistance {
+                        visionFlowDivergenceFrames += 1
+                        pendingVisionRecovery.append((
+                            frameIndex: frameCount,
+                            point: visionPoint
+                        ))
+                        if pendingVisionRecovery.count > 3 {
+                            pendingVisionRecovery.removeFirst()
+                        }
+                    } else {
+                        visionFlowDivergenceFrames = 0
+                        pendingVisionRecovery.removeAll(keepingCapacity: true)
+                    }
+
+                    if visionFlowDivergenceFrames >= 3 {
+                        for recovery in pendingVisionRecovery where recovery.frameIndex < samples.count {
+                            let previous = samples[recovery.frameIndex]
+                            samples[recovery.frameIndex] = TrackingSample(
+                                point: recovery.point,
+                                presentationTime: previous.presentationTime,
+                                confidence: max(previous.confidence, 0.35)
+                            )
+                            visionCorrectionAnchors.removeAll {
+                                $0.frameIndex == recovery.frameIndex
+                            }
+                            visionCorrectionAnchors.append(VisionCorrectionAnchor(
+                                frameIndex: recovery.frameIndex,
+                                correctionPixels: .zero
+                            ))
+                        }
+                        selectedPoint = visionPoint
+                        selectedConfidence = max(0.35, min(0.70, visionConfidence))
+                        gpuTracker.reanchor(
+                            to: currentTexture,
+                            at: SIMD2<Float>(Float(visionPoint.x), Float(visionPoint.y))
+                        )
+                        visionFlowDivergenceFrames = 0
+                        pendingVisionRecovery.removeAll(keepingCapacity: true)
+                        if debugMode {
+                            print(String(
+                                format: "Vision/GPU 分歧 %.1fpx，第 %d 帧重锚",
+                                disagreementPixels,
+                                frameCount
+                            ))
+                        }
+                    }
+                } else {
+                    visionFlowDivergenceFrames = 0
+                    pendingVisionRecovery.removeAll(keepingCapacity: true)
+                }
+
+                selectedPoint.x = max(0, min(1, selectedPoint.x))
+                selectedPoint.y = max(0, min(1, selectedPoint.y))
+
+                if frameCount > 0,
+                   flowEstimate != nil,
+                   let visionPoint,
+                   visionConfidence >= 0.35 {
+                    let correctionPixels = CGPoint(
+                        x: (visionPoint.x - selectedPoint.x) * frameSize.width,
+                        y: (visionPoint.y - selectedPoint.y) * frameSize.height
+                    )
+                    let correctionMagnitude = hypot(correctionPixels.x, correctionPixels.y)
+                    let correctionLimit = max(
+                        12,
+                        min(max(trackingBoxSize.width, trackingBoxSize.height) * 0.45, 56)
+                    )
+                    if correctionMagnitude <= correctionLimit {
+                        visionCorrectionAnchors.append(VisionCorrectionAnchor(
+                            frameIndex: frameCount,
+                            correctionPixels: correctionPixels
+                        ))
+                    }
+                }
+
+                samples.append(TrackingSample(
+                    point: selectedPoint,
+                    presentationTime: pts,
+                    confidence: selectedConfidence
+                ))
+                lastPoint = selectedPoint
                 previousTexture = currentTexture
                 frameCount += 1
-                if frameCount == 1 || frameCount == totalFrames || frameCount % visionProgressInterval == 0 {
-                    let prog = 0.05 + Double(frameCount) / Double(max(totalFrames, 1)) * 0.4
-                    progressHandler(min(prog, 0.45), "Vision 跟踪中 \(frameCount)/\(totalFrames)")
+
+                if frameCount == 1 || frameCount == totalFrames || frameCount % progressInterval == 0 {
+                    let progress = 0.05 + Double(frameCount) / Double(totalFrames) * 0.4
+                    progressHandler(
+                        min(progress, 0.45),
+                        "区域跟踪中 \(frameCount)/\(totalFrames)"
+                    )
                 }
             }
         }
-        
-        return !trackingFailed && reader.status == .completed && !trajectory.isEmpty ? trajectory : nil
+
+        guard !failed, reader.status == .completed else { return nil }
+        let orderedVisionAnchors = visionCorrectionAnchors.sorted {
+            $0.frameIndex < $1.frameIndex
+        }
+        let correctedSamples = applyVisionDriftCorrection(
+            to: samples,
+            anchors: orderedVisionAnchors,
+            frameSize: frameSize,
+            fps: fps
+        )
+        if debugMode {
+            let lowConfidenceCount = correctedSamples.filter { $0.confidence < 0.10 }.count
+            print(
+                "区域跟踪完成: \(correctedSamples.count) 帧，低置信 \(lowConfidenceCount) 帧，" +
+                "Vision 漂移锚点 \(visionCorrectionAnchors.count) 个"
+            )
+        }
+        return correctedSamples.count > 2 ? correctedSamples : nil
     }
 
-    private func expandBoundingBox(_ rect: CGRect, scale: CGFloat) -> CGRect {
-        let newWidth = min(0.5, max(rect.width, rect.width * scale))
-        let newHeight = min(0.5, max(rect.height, rect.height * scale))
-        let centerX = rect.midX
-        let centerY = rect.midY
-        let x = max(0, min(1 - newWidth, centerX - newWidth / 2))
-        let y = max(0, min(1 - newHeight, centerY - newHeight / 2))
-        return CGRect(x: x, y: y, width: newWidth, height: newHeight)
-    }
+    private func applyVisionDriftCorrection(
+        to samples: [TrackingSample],
+        anchors: [VisionCorrectionAnchor],
+        frameSize: CGSize,
+        fps: Double
+    ) -> [TrackingSample] {
+        guard samples.count > 2, anchors.count >= 3 else { return samples }
 
-    private func predictedSearchRect(
-        from rect: CGRect,
-        point: CGPoint,
-        velocity: CGPoint,
-        lostFrames: Int
-    ) -> CGRect {
-        let projectedCenterX = point.x + velocity.x * CGFloat(min(lostFrames, 6))
-        let projectedCenterY = 1 - point.y - velocity.y * CGFloat(min(lostFrames, 6))
-        let scale = min(2.8, 1.0 + CGFloat(lostFrames) * 0.2)
-        let expanded = expandBoundingBox(rect, scale: scale)
-        let width = expanded.width
-        let height = expanded.height
-        let x = max(0, min(1 - width, projectedCenterX - width / 2))
-        let y = max(0, min(1 - height, projectedCenterY - height / 2))
-        return CGRect(x: x, y: y, width: width, height: height)
+        var smoothedAnchors = anchors
+        // A three-frame median rejects an isolated Vision wobble without
+        // hiding a real two-frame correction from the independent tracker.
+        let radius = max(1, min(3, Int((fps * 0.02).rounded(.toNearestOrEven))))
+        for index in anchors.indices {
+            let lower = max(0, index - radius)
+            let upper = min(anchors.count - 1, index + radius)
+            let window = Array(anchors[lower...upper])
+            let medianX = median(window.map { Float($0.correctionPixels.x) })
+            let medianY = median(window.map { Float($0.correctionPixels.y) })
+            smoothedAnchors[index] = VisionCorrectionAnchor(
+                frameIndex: anchors[index].frameIndex,
+                correctionPixels: CGPoint(x: CGFloat(medianX), y: CGFloat(medianY))
+            )
+        }
+        smoothedAnchors[0] = VisionCorrectionAnchor(frameIndex: 0, correctionPixels: .zero)
+
+        var result = samples
+        var anchorIndex = 0
+        for frameIndex in result.indices {
+            while anchorIndex + 1 < smoothedAnchors.count,
+                  smoothedAnchors[anchorIndex + 1].frameIndex <= frameIndex {
+                anchorIndex += 1
+            }
+
+            let correction: CGPoint
+            if anchorIndex + 1 < smoothedAnchors.count {
+                let lower = smoothedAnchors[anchorIndex]
+                let upper = smoothedAnchors[anchorIndex + 1]
+                let span = max(upper.frameIndex - lower.frameIndex, 1)
+                let amount = CGFloat(frameIndex - lower.frameIndex) / CGFloat(span)
+                correction = CGPoint(
+                    x: lower.correctionPixels.x + (upper.correctionPixels.x - lower.correctionPixels.x) * amount,
+                    y: lower.correctionPixels.y + (upper.correctionPixels.y - lower.correctionPixels.y) * amount
+                )
+            } else {
+                correction = smoothedAnchors[anchorIndex].correctionPixels
+            }
+
+            result[frameIndex] = TrackingSample(
+                point: CGPoint(
+                    x: max(0, min(1, samples[frameIndex].point.x + correction.x / frameSize.width)),
+                    y: max(0, min(1, samples[frameIndex].point.y + correction.y / frameSize.height))
+                ),
+                presentationTime: samples[frameIndex].presentationTime,
+                confidence: samples[frameIndex].confidence
+            )
+        }
+        return result
     }
 
     private func makeTrackingRect(

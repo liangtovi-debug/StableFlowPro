@@ -13,31 +13,24 @@ PRODUCT_BUNDLE_IDENTIFIER="com.stableflow.pro"
 MARKETING_VERSION="${MARKETING_VERSION:-0.1.0}"
 CURRENT_PROJECT_VERSION="${CURRENT_PROJECT_VERSION:-1}"
 MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
-ARM64_BUILD_DIR="$ROOT_DIR/.build/arm64-apple-macosx/release"
-X86_64_BUILD_DIR="$ROOT_DIR/.build/x86_64-apple-macosx/release"
-UNIVERSAL_BINARY="$DIST_DIR/$EXECUTABLE_NAME-universal"
+BUILD_ARGS=(-c release --arch arm64 --arch x86_64 --package-path "$ROOT_DIR")
 
 mkdir -p "$DIST_DIR"
 
-echo "==> Building arm64 release executable"
-swift build -c release --arch arm64 --package-path "$ROOT_DIR"
-
-echo "==> Building x86_64 release executable"
-swift build -c release --arch x86_64 --package-path "$ROOT_DIR"
-
-echo "==> Creating universal executable"
-rm -f "$UNIVERSAL_BINARY"
-lipo -create \
-  "$ARM64_BUILD_DIR/$EXECUTABLE_NAME" \
-  "$X86_64_BUILD_DIR/$EXECUTABLE_NAME" \
-  -output "$UNIVERSAL_BINARY"
+echo "==> Building universal release executable"
+swift build "${BUILD_ARGS[@]}"
+BUILD_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
+ARCHS=" $(lipo -archs "$BUILD_DIR/$EXECUTABLE_NAME") "
+for arch in arm64 x86_64; do
+  [[ "$ARCHS" == *" $arch "* ]] || { echo "Missing architecture: $arch" >&2; exit 1; }
+done
 
 echo "==> Creating app bundle"
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-cp "$UNIVERSAL_BINARY" "$MACOS_DIR/$EXECUTABLE_NAME"
-cp -R "$ARM64_BUILD_DIR/StableFlow_StableFlow.bundle" "$RESOURCES_DIR/StableFlow_StableFlow.bundle"
+cp "$BUILD_DIR/$EXECUTABLE_NAME" "$MACOS_DIR/$EXECUTABLE_NAME"
+cp -R "$BUILD_DIR/StableFlow_StableFlow.bundle" "$RESOURCES_DIR/StableFlow_StableFlow.bundle"
 
 # 复制应用图标
 if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
