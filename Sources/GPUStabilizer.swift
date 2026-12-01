@@ -6,6 +6,41 @@ import MetalKit
 import simd
 
 class GPUStabilizer {
+
+    struct RegionFlowEstimate {
+        let offset: SIMD2<Float>
+        let confidence: Float
+        let inlierCount: Int
+        let sampleCount: Int
+    }
+
+    struct TrackEstimate {
+        let point: SIMD2<Float>
+        let confidence: Float
+        let regionFlowConfidence: Float
+    }
+
+    private struct FlowMatchResult {
+        var offset: SIMD2<Int32> = .zero
+        var error: Float = .greatestFiniteMagnitude
+        var valid: UInt32 = 0
+    }
+
+    private struct FlowCandidate {
+        let sourceOffset: SIMD2<Float>
+        let offset: SIMD2<Float>
+        let error: Float
+    }
+
+    private struct AffineFlowModel {
+        let dx: SIMD3<Float>
+        let dy: SIMD3<Float>
+
+        func predictedOffset(at point: SIMD2<Float>) -> SIMD2<Float> {
+            let basis = SIMD3<Float>(1, point.x, point.y)
+            return SIMD2<Float>(simd_dot(dx, basis), simd_dot(dy, basis))
+        }
+    }
     
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
@@ -38,6 +73,9 @@ class GPUStabilizer {
     var maxSearchRadius: Float = 120.0
     var templateRefreshInterval: Int = 12
     var templateValidationDistance: Float = 0.035
+    private var trackingRegionSizePixels = SIMD2<Float>(80, 80)
+    private var consecutiveLowConfidenceFrames = 0
+    private var regionConfigured = false
     
     // Multi-point tracking (3x3 grid = 9 points)
     let pointOffsets: [SIMD2<Float>] = [
@@ -52,6 +90,14 @@ class GPUStabilizer {
     
     // 调试模式
     var debugMode: Bool = false
+
+    func configureTrackingRegion(width: CGFloat, height: CGFloat) {
+        regionConfigured = true
+        trackingRegionSizePixels = SIMD2<Float>(
+            max(24, Float(width)),
+            max(24, Float(height))
+        )
+    }
     
     init?() {
         guard let device = MTLCreateSystemDefaultDevice() else {
@@ -330,47 +376,48 @@ class GPUStabilizer {
         return SIMD2<Float>(avgX, avgY)
     }
     
-    // 🚀 并行多点光流 - 一次GPU dispatch处理9个点（大幅提速）
     func trackPointMultiPointParallel(
         prev: MTLTexture,
         curr: MTLTexture,
         centerPoint: SIMD2<Float>
     ) -> SIMD2<Float>? {
+        estimateRegionFlow(prev: prev, curr: curr, centerPoint: centerPoint)?.offset
+    }
+
+    // 并行区域光流：在用户框选区域内取样，再用鲁棒统计求位移。
+    private func estimateRegionFlow(
+        prev: MTLTexture,
+        curr: MTLTexture,
+        centerPoint: SIMD2<Float>
+    ) -> RegionFlowEstimate? {
         
         guard let pipeline = opticalFlowMultiPointPipeline else {
-            // fallback to old method
-            return trackPointMultiPoint(prev: prev, curr: curr, centerPoint: centerPoint)
+            guard let offset = trackPointMultiPoint(prev: prev, curr: curr, centerPoint: centerPoint) else {
+                return nil
+            }
+            return RegionFlowEstimate(
+                offset: offset,
+                confidence: 0.35,
+                inlierCount: pointOffsets.count,
+                sampleCount: pointOffsets.count
+            )
         }
         
         let width = Float(prev.width)
         let height = Float(prev.height)
         
-        // 准备9个点的坐标（归一化）
-        var points: [SIMD2<Float>] = []
-        for offset in pointOffsets {
-            let px = centerPoint.x + offset.x / Float(prev.width)
-            let py = centerPoint.y + offset.y / Float(prev.height)
-            
-            // 边界检查
-            if px > 0.02 && px < 0.98 && py > 0.02 && py < 0.98 {
-                points.append(SIMD2<Float>(px, py))
-            } else {
-                points.append(centerPoint)  // 用中心点代替
-            }
-        }
+        let points = regionConfigured ? trackingPoints(
+            around: centerPoint,
+            textureWidth: prev.width,
+            textureHeight: prev.height
+        ) : pointOffsets.map { centerPoint + $0 / SIMD2<Float>(width, height) }
+        guard !points.isEmpty else { return nil }
         
-        // 创建结果 buffer
-        guard let resultX = device.makeBuffer(length: MemoryLayout<UInt32>.size, options: .storageModeShared),
-              let resultY = device.makeBuffer(length: MemoryLayout<UInt32>.size, options: .storageModeShared),
-              let resultCount = device.makeBuffer(length: MemoryLayout<UInt32>.size, options: .storageModeShared) else {
+        let resultLength = MemoryLayout<FlowMatchResult>.stride * points.count
+        guard let resultBuffer = device.makeBuffer(length: resultLength, options: .storageModeShared) else {
             return nil
         }
-        
-        // 初始化
-        var zero: UInt32 = 0
-        memcpy(resultX.contents(), &zero, MemoryLayout<UInt32>.size)
-        memcpy(resultY.contents(), &zero, MemoryLayout<UInt32>.size)
-        memcpy(resultCount.contents(), &zero, MemoryLayout<UInt32>.size)
+        memset(resultBuffer.contents(), 0, resultLength)
         
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else {
@@ -380,50 +427,226 @@ class GPUStabilizer {
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(prev, index: 0)
         encoder.setTexture(curr, index: 1)
-        encoder.setBuffer(resultX, offset: 0, index: 0)
-        encoder.setBuffer(resultY, offset: 0, index: 1)
-        encoder.setBuffer(resultCount, offset: 0, index: 2)
+        encoder.setBuffer(resultBuffer, offset: 0, index: 0)
         
-        // 传递9个点
-        var pointsArray = points
         var size = SIMD2<Float>(width, height)
         var radius = Int32(searchRadius)
         var numPoints = Int32(points.count)
         
-        encoder.setBytes(&pointsArray, length: MemoryLayout<SIMD2<Float>>.size * points.count, index: 3)
-        encoder.setBytes(&size, length: MemoryLayout<SIMD2<Float>>.size, index: 4)
-        encoder.setBytes(&radius, length: MemoryLayout<Int32>.size, index: 5)
-        encoder.setBytes(&numPoints, length: MemoryLayout<Int32>.size, index: 6)
-        
-        // 一次 dispatch 处理所有点
-        let threadsPerGroup = MTLSize(width: 9, height: 1, depth: 1)
-        let numGroups = MTLSize(width: 1, height: 1, depth: 1)
-        
-        encoder.dispatchThreadgroups(numGroups, threadsPerThreadgroup: threadsPerGroup)
+        points.withUnsafeBytes { rawBuffer in
+            if let baseAddress = rawBuffer.baseAddress {
+                encoder.setBytes(baseAddress, length: rawBuffer.count, index: 1)
+            }
+        }
+        encoder.setBytes(&size, length: MemoryLayout<SIMD2<Float>>.stride, index: 2)
+        encoder.setBytes(&radius, length: MemoryLayout<Int32>.stride, index: 3)
+        encoder.setBytes(&numPoints, length: MemoryLayout<Int32>.stride, index: 4)
+
+        let threadWidth = max(1, min(points.count, pipeline.maxTotalThreadsPerThreadgroup))
+        encoder.dispatchThreads(
+            MTLSize(width: points.count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: threadWidth, height: 1, depth: 1)
+        )
         encoder.endEncoding()
         
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
+        
         guard commandBuffer.status == .completed else { return nil }
-        
-        // 读取结果
-        let dx = Int32(bitPattern: resultX.contents().load(as: UInt32.self))
-        let dy = Int32(bitPattern: resultY.contents().load(as: UInt32.self))
-        let count = Int32(bitPattern: resultCount.contents().load(as: UInt32.self))
-        
-        guard count > 0 else {
-            return nil  // 跟踪失败
+        let matches = resultBuffer.contents().bindMemory(
+            to: FlowMatchResult.self,
+            capacity: points.count
+        )
+        var candidates: [FlowCandidate] = []
+        candidates.reserveCapacity(points.count)
+        for index in 0..<points.count {
+            let match = matches[index]
+            guard match.valid >= (regionConfigured ? 2 : 1), match.error.isFinite else { continue }
+            candidates.append(FlowCandidate(
+                sourceOffset: SIMD2<Float>(
+                    (points[index].x - centerPoint.x) * width,
+                    (points[index].y - centerPoint.y) * height
+                ),
+                offset: SIMD2<Float>(Float(match.offset.x), Float(match.offset.y)),
+                error: match.error
+            ))
         }
-        
-        let avgDx = Float(dx) / Float(count)
-        let avgDy = Float(dy) / Float(count)
-        
-        // 限制最大跳变
-        let maxJump: Float = 20.0
-        let clampedDx = max(-maxJump, min(maxJump, avgDx))
-        let clampedDy = max(-maxJump, min(maxJump, avgDy))
-        
-        return SIMD2<Float>(clampedDx, clampedDy)
+
+        if !regionConfigured {
+            guard !candidates.isEmpty else { return nil }
+            let offset = candidates.reduce(SIMD2<Float>.zero) { $0 + $1.offset } / Float(candidates.count)
+            return RegionFlowEstimate(offset: offset, confidence: 1, inlierCount: candidates.count, sampleCount: points.count)
+        }
+        return robustFlowEstimate(candidates, sampleCount: points.count)
+    }
+
+    private func trackingPoints(
+        around center: SIMD2<Float>,
+        textureWidth: Int,
+        textureHeight: Int
+    ) -> [SIMD2<Float>] {
+        let xFractions: [Float] = [-0.72, -0.36, 0, 0.36, 0.72]
+        let yFractions: [Float] = [-0.72, -0.36, 0, 0.36, 0.72]
+        let marginX = Float(searchRadius + 5) / Float(max(textureWidth, 1))
+        let marginY = Float(searchRadius + 5) / Float(max(textureHeight, 1))
+        let halfWidth = min(trackingRegionSizePixels.x * 0.5, Float(textureWidth) * 0.2)
+        let halfHeight = min(trackingRegionSizePixels.y * 0.5, Float(textureHeight) * 0.2)
+
+        var points: [SIMD2<Float>] = []
+        points.reserveCapacity(xFractions.count * yFractions.count)
+        for fy in yFractions {
+            for fx in xFractions {
+                let point = SIMD2<Float>(
+                    center.x + fx * halfWidth / Float(max(textureWidth, 1)),
+                    center.y + fy * halfHeight / Float(max(textureHeight, 1))
+                )
+                if point.x >= marginX, point.x <= 1 - marginX,
+                   point.y >= marginY, point.y <= 1 - marginY {
+                    points.append(point)
+                }
+            }
+        }
+
+        if points.count < 5,
+           center.x >= marginX, center.x <= 1 - marginX,
+           center.y >= marginY, center.y <= 1 - marginY {
+            return [center]
+        }
+        return points
+    }
+
+    private func robustFlowEstimate(
+        _ candidates: [FlowCandidate],
+        sampleCount: Int
+    ) -> RegionFlowEstimate? {
+        guard candidates.count >= max(3, sampleCount / 5) else { return nil }
+
+        let initialModel = fitAffineFlow(candidates)
+        let medianOffset = SIMD2<Float>(
+            median(candidates.map { $0.offset.x }),
+            median(candidates.map { $0.offset.y })
+        )
+        let residuals = candidates.map { candidate -> Float in
+            let predicted = initialModel?.predictedOffset(at: candidate.sourceOffset) ?? medianOffset
+            return hypot(candidate.offset.x - predicted.x, candidate.offset.y - predicted.y)
+        }
+        let medianResidual = median(residuals)
+        let deviations = residuals.map { abs($0 - medianResidual) }
+        let mad = median(deviations)
+        let inlierLimit = max(1.25, medianResidual + max(1.0, mad * 2.8))
+
+        let inliers = zip(candidates, residuals).compactMap { candidate, residual in
+            residual <= inlierLimit ? candidate : nil
+        }
+        guard inliers.count >= max(3, sampleCount / 5) else { return nil }
+
+        var errorSum: Float = 0
+        for candidate in inliers {
+            errorSum += candidate.error
+        }
+
+        let meanError = errorSum / Float(inliers.count)
+        let support = Float(inliers.count) / Float(max(sampleCount, 1))
+        let matchQuality = max(0, min(1, 1 - meanError / 0.15))
+        let residualQuality = max(0, min(1, 1 - medianResidual / 4))
+        let confidence = max(
+            0,
+            min(1, support * 0.55 + matchQuality * 0.30 + residualQuality * 0.15)
+        )
+        let maxJump = max(20, Float(searchRadius))
+        // The affine model is valuable for rejecting scale/rotation-consistent
+        // samples, but its intercept can drift on repeated textures. The
+        // coordinate median of affine inliers is the safer center translation.
+        var offset = SIMD2<Float>(
+            median(inliers.map { $0.offset.x }),
+            median(inliers.map { $0.offset.y })
+        )
+        offset.x = max(-maxJump, min(maxJump, offset.x))
+        offset.y = max(-maxJump, min(maxJump, offset.y))
+
+        return RegionFlowEstimate(
+            offset: offset,
+            confidence: confidence,
+            inlierCount: inliers.count,
+            sampleCount: sampleCount
+        )
+    }
+
+    private func fitAffineFlow(_ candidates: [FlowCandidate]) -> AffineFlowModel? {
+        guard candidates.count >= 6 else { return nil }
+
+        var normal = [[Double]](
+            repeating: [Double](repeating: 0, count: 3),
+            count: 3
+        )
+        var targetX = [Double](repeating: 0, count: 3)
+        var targetY = [Double](repeating: 0, count: 3)
+
+        for candidate in candidates {
+            let basis = [
+                1.0,
+                Double(candidate.sourceOffset.x),
+                Double(candidate.sourceOffset.y),
+            ]
+            let weight = min(12.0, max(1.0, 1.0 / Double(candidate.error + 0.02)))
+            for row in 0..<3 {
+                targetX[row] += weight * basis[row] * Double(candidate.offset.x)
+                targetY[row] += weight * basis[row] * Double(candidate.offset.y)
+                for column in 0..<3 {
+                    normal[row][column] += weight * basis[row] * basis[column]
+                }
+            }
+        }
+
+        guard let coefficientsX = solve3x3(normal, targetX),
+              let coefficientsY = solve3x3(normal, targetY) else {
+            return nil
+        }
+        return AffineFlowModel(
+            dx: SIMD3<Float>(coefficientsX.map(Float.init)),
+            dy: SIMD3<Float>(coefficientsY.map(Float.init))
+        )
+    }
+
+    private func solve3x3(_ matrix: [[Double]], _ target: [Double]) -> [Double]? {
+        guard matrix.count == 3, target.count == 3 else { return nil }
+        var augmented = (0..<3).map { row in
+            matrix[row] + [target[row]]
+        }
+
+        for column in 0..<3 {
+            guard let pivotRow = (column..<3).max(by: {
+                abs(augmented[$0][column]) < abs(augmented[$1][column])
+            }), abs(augmented[pivotRow][column]) > 1e-9 else {
+                return nil
+            }
+            if pivotRow != column {
+                augmented.swapAt(pivotRow, column)
+            }
+
+            let pivot = augmented[column][column]
+            for valueIndex in column..<4 {
+                augmented[column][valueIndex] /= pivot
+            }
+            for row in 0..<3 where row != column {
+                let factor = augmented[row][column]
+                for valueIndex in column..<4 {
+                    augmented[row][valueIndex] -= factor * augmented[column][valueIndex]
+                }
+            }
+        }
+
+        return augmented.map { $0[3] }
+    }
+
+    private func median(_ values: [Float]) -> Float {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let middle = sorted.count / 2
+        if sorted.count.isMultiple(of: 2) {
+            return (sorted[middle - 1] + sorted[middle]) * 0.5
+        }
+        return sorted[middle]
     }
     
     // 主跟踪函数
@@ -550,7 +773,7 @@ class GPUStabilizer {
     }
     
     // 模板匹配搜索（全局搜索）
-    func templateMatch(texture: MTLTexture) -> (position: SIMD2<Float>, error: Float)? {
+    func templateMatch(texture: MTLTexture, around searchCenter: SIMD2<Float>? = nil) -> (position: SIMD2<Float>, error: Float)? {
         guard let templateTex = templateTexture,
               let pipeline = templateMatchPipeline else {
             return nil
@@ -582,7 +805,7 @@ class GPUStabilizer {
         encoder.setTexture(templateTex, index: 1)
         encoder.setBuffer(errorsBuffer, offset: 0, index: 0)
         
-        var center = currentPoint
+        var center = searchCenter ?? currentPoint
         var imageSize = SIMD2<Float>(Float(texture.width), Float(texture.height))
         var radius = searchRadiusTemplate
         
@@ -634,8 +857,8 @@ class GPUStabilizer {
         let dy = minIndex / (searchR * 2 + 1) - searchR
         
         let bestPosition = SIMD2<Float>(
-            currentPoint.x + Float(dx) / Float(texture.width),
-            currentPoint.y + Float(dy) / Float(texture.height)
+            center.x + Float(dx) / Float(texture.width),
+            center.y + Float(dy) / Float(texture.height)
         )
         
         return (bestPosition, minError)
@@ -763,5 +986,92 @@ class GPUStabilizer {
         }
 
         return currentPoint
+    }
+
+    func trackWithRecoveryEstimate(
+        prev: MTLTexture,
+        curr: MTLTexture,
+        centerPoint: SIMD2<Float>
+    ) -> TrackEstimate {
+
+        frameIndex += 1
+
+        if templateTexture == nil {
+            initTemplate(from: prev, at: centerPoint)
+            currentPoint = centerPoint
+            lastGoodPoint = centerPoint
+        }
+
+        let flowEstimate = estimateRegionFlow(prev: prev, curr: curr, centerPoint: centerPoint)
+        var flowValid = false
+        var flowResult = centerPoint
+        var motion: Float = 0
+
+        if let flowEstimate {
+            motion = hypot(flowEstimate.offset.x, flowEstimate.offset.y)
+            if motion < flowFailThreshold, flowEstimate.confidence >= 0.30 {
+                flowValid = true
+                flowResult = SIMD2<Float>(
+                    centerPoint.x + flowEstimate.offset.x / Float(curr.width),
+                    centerPoint.y + flowEstimate.offset.y / Float(curr.height)
+                )
+            }
+        }
+
+        if !flowValid {
+            consecutiveLowConfidenceFrames += 1
+        }
+        let expandedRecoveryRadius = minSearchRadius + Float(consecutiveLowConfidenceFrames * 8)
+        searchRadiusTemplate = min(
+            max(max(motion * 2.0, minSearchRadius), expandedRecoveryRadius),
+            maxSearchRadius
+        )
+
+        let dimensions = SIMD2<Float>(Float(curr.width), Float(curr.height))
+        let prediction = Float(min(consecutiveLowConfidenceFrames, 6))
+        let searchCenter = flowValid ? flowResult : lastGoodPoint + velocity * prediction / dimensions
+        let match = templateMatch(texture: curr, around: searchCenter)
+        let trusted = match.flatMap { $0.error < 0.08 ? $0 : nil }
+        var point = lastGoodPoint
+        var confidence: Float = 0
+        if flowValid, let flowEstimate {
+            point = flowResult
+            velocity = flowEstimate.offset
+            confidence = flowEstimate.confidence
+            if let trusted {
+                let distance = simd_length((trusted.position - flowResult) * dimensions)
+                let tolerance = max(3, min(max(trackingRegionSizePixels.x, trackingRegionSizePixels.y) * 0.16, 14))
+                consecutiveLowConfidenceFrames = 0
+                if distance > tolerance {
+                    point = trusted.position
+                    confidence = min(confidence, 0.25)
+                } else if motion < stableMotionThreshold * 0.35, frameIndex % max(templateRefreshInterval, 1) == 0 {
+                    updateTemplate(from: curr, at: point)
+                }
+            } else {
+                confidence = min(confidence, 0.20)
+                consecutiveLowConfidenceFrames = min(consecutiveLowConfidenceFrames + 1, 20)
+            }
+        } else if let trusted {
+            point = trusted.position
+            confidence = min(0.27, max(0.12, (0.08 - trusted.error) / 0.08 * 0.27))
+        }
+
+        currentPoint = simd_clamp(point, .zero, SIMD2<Float>(repeating: 1))
+        if confidence >= 0.30 { lastGoodPoint = currentPoint }
+        return TrackEstimate(point: currentPoint, confidence: confidence, regionFlowConfidence: flowEstimate?.confidence ?? 0)
+    }
+
+    func reanchor(to texture: MTLTexture, at point: SIMD2<Float>) {
+        currentPoint = point
+        lastGoodPoint = point
+        velocity = .zero
+        templateTexture = nil
+        initTemplate(from: texture, at: point)
+    }
+
+    func relocatePreservingTemplate(to point: SIMD2<Float>) {
+        currentPoint = point
+        velocity = .zero
     }
 }

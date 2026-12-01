@@ -409,17 +409,22 @@ kernel void extractPatch(
 // 并行多点光流 - 一次dispatch处理9个点
 // ============================================================
 
-// 每个线程跟踪一个点，9个线程并行
+struct FlowMatchResult {
+    int2 offset;
+    float error;
+    uint valid;
+};
+
+// 每个线程跟踪框内的一个点。结果逐点写回，由 CPU 做鲁棒统计，
+// 避免一个错误点污染整帧位移。
 kernel void opticalFlowMultiPoint(
     texture2d<float, access::read> prevTex [[texture(0)]],
     texture2d<float, access::read> currTex [[texture(1)]],
-    device atomic_uint *resultX [[buffer(0)]],
-    device atomic_uint *resultY [[buffer(1)]],
-    device atomic_uint *resultCount [[buffer(2)]],
-    constant float2 *points [[buffer(3)]],        // 9个点（归一化坐标）
-    constant float2 &size [[buffer(4)]],          // 图像尺寸
-    constant int &radius [[buffer(5)]],           // 搜索半径
-    constant int &numPoints [[buffer(6)]],        // 点数量
+    device FlowMatchResult *results [[buffer(0)]],
+    constant float2 *points [[buffer(1)]],
+    constant float2 &size [[buffer(2)]],
+    constant int &radius [[buffer(3)]],
+    constant int &numPoints [[buffer(4)]],
     uint tid [[thread_position_in_grid]]
 ) {
     // 每个线程处理一个点
@@ -507,10 +512,8 @@ kernel void opticalFlowMultiPoint(
     
     // 只有误差在阈值内才接受
     float confidenceThreshold = 0.15;
-    if (bestError < confidenceThreshold) {
-        // 使用 tid 作为索引区分不同点
-        atomic_fetch_add_explicit(resultX, bestDx, memory_order_relaxed);
-        atomic_fetch_add_explicit(resultY, bestDy, memory_order_relaxed);
-        atomic_fetch_add_explicit(resultCount, 1, memory_order_relaxed);
-    }
+    results[tid].offset = int2(bestDx, bestDy);
+    results[tid].error = bestError;
+    // Weak matches remain available to the legacy fixed-size grid.
+    results[tid].valid = bestError >= confidenceThreshold ? 0u : (gradientEnergy / 49.0 > 0.008 ? 2u : 1u);
 }

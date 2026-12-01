@@ -91,6 +91,24 @@ final class GPUStabilizerTests: XCTestCase {
         XCTAssertEqual(fallback.y, -2, accuracy: 0.001)
     }
 
+    func testSelectedRegionUsesTextureAwayFromAFlatCenter() throws {
+        let tracker = try makeTracker()
+        let side = 192
+        var pixels = noise(width: side, height: side)
+        for y in 78...114 {
+            for x in 78...114 { pixels[y * side + x] = 128 }
+        }
+        let prev = try texture(pixels, width: side, height: side, tracker: tracker)
+        let curr = try texture(translated(pixels, width: side, height: side, dx: 5, dy: -3),
+                               width: side, height: side, tracker: tracker)
+        let center = SIMD2<Float>(0.5, 0.5)
+        XCTAssertNil(tracker.trackPointMultiPointParallel(prev: prev, curr: curr, centerPoint: center))
+        tracker.configureTrackingRegion(width: 120, height: 120)
+        let motion = try XCTUnwrap(tracker.trackPointMultiPointParallel(prev: prev, curr: curr, centerPoint: center))
+        XCTAssertEqual(motion.x, 5, accuracy: 0.01)
+        XCTAssertEqual(motion.y, -3, accuracy: 0.01)
+    }
+
     func testFirstRecoveryCallTracksCurrentFrame() throws {
         let tracker = try makeTracker()
         let side = 128
