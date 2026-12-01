@@ -311,40 +311,14 @@ class ImprovedStabilizer {
         let centerX: Float = 0.5
         let centerY: Float = 0.5
         
-        var transforms: [(x: Float, y: Float)] = []
-        var desiredCenterTransforms: [(x: Float, y: Float)] = []
-        let centeringResponsiveness = max(0.85, min(1.0, Float(0.7 + stabilizeStrength * 0.3)))
-        let centeringWarmupFrames = 0
-
-        let compensationTrajectory = shouldCenterTrackedFeature ? centerLockTrajectory : filteredTrajectory
-        for i in 0..<compensationTrajectory.count {
-            let currentX = compensationTrajectory[i].x
-            let currentY = compensationTrajectory[i].y
-            
-            if shouldCenterTrackedFeature {
-                let desiredDx = (centerX - currentX) * Float(width)
-                let desiredDy = (currentY - centerY) * Float(height)
-                let warmupProgress: Float
-                if centeringWarmupFrames > 0 {
-                    let rawProgress = min(1.0, Float(i + 1) / Float(centeringWarmupFrames))
-                    warmupProgress = rawProgress * rawProgress * (3 - 2 * rawProgress)
-                } else {
-                    warmupProgress = 1.0
-                }
-                let dx = desiredDx * warmupProgress
-                let dy = desiredDy * warmupProgress
-                desiredCenterTransforms.append((x: dx, y: dy))
-                transforms.append((x: dx, y: dy))
-            } else {
-                let smoothX = i < smoothTrajectory.count ? smoothTrajectory[i].x : currentX
-                let smoothY = i < smoothTrajectory.count ? smoothTrajectory[i].y : currentY
-                let dx = (smoothX - currentX) * Float(stabilizeStrength) * Float(width)
-                let dy = (currentY - smoothY) * Float(stabilizeStrength) * Float(height)
-                transforms.append((x: dx, y: dy))
-            }
-        }
-
-        if shouldCenterTrackedFeature, desiredCenterTransforms.count == transforms.count {
+        let desiredCenterTransforms = shouldCenterTrackedFeature
+            ? Self.centerFollowTransforms(
+                for: centerLockTrajectory, width: width, height: height,
+                fps: fps, strength: stabilizeStrength
+            )
+            : []
+        var transforms: [(x: Float, y: Float)]
+        if shouldCenterTrackedFeature {
             let centeringWindowRadius = max(
                 3,
                 min(
@@ -359,9 +333,17 @@ class ImprovedStabilizer {
             if debugMode {
                 print("居中模式: 使用离线对称平滑补偿")
                 print("居中平滑窗口: \(centeringWindowRadius)")
-                print("居中响应系数: \(centeringResponsiveness)")
+                print("居中跟随强度: \(stabilizeStrength)")
             }
         } else {
+            transforms = filteredTrajectory.enumerated().map { i, point in
+                let smoothX = i < smoothTrajectory.count ? smoothTrajectory[i].x : point.x
+                let smoothY = i < smoothTrajectory.count ? smoothTrajectory[i].y : point.y
+                return (
+                    x: (smoothX - point.x) * Float(stabilizeStrength) * Float(width),
+                    y: (point.y - smoothY) * Float(stabilizeStrength) * Float(height)
+                )
+            }
             // 普通防抖仍然使用单向平滑。
             let transformAlpha: Float = 0.15
             for i in 1..<transforms.count {
@@ -411,10 +393,10 @@ class ImprovedStabilizer {
             print("=== GPU 变换调试 ===")
             print("变换点数: \(transforms.count)")
             print("shouldCenter: \(shouldCenterTrackedFeature)")
-            if shouldCenterTrackedFeature && !compensationTrajectory.isEmpty {
-                let step = max(1, compensationTrajectory.count / 20)
-                for si in stride(from: 0, to: compensationTrajectory.count, by: step) {
-                    let cx = compensationTrajectory[si].x, cy = compensationTrajectory[si].y
+            if shouldCenterTrackedFeature && !centerLockTrajectory.isEmpty {
+                let step = max(1, centerLockTrajectory.count / 20)
+                for si in stride(from: 0, to: centerLockTrajectory.count, by: step) {
+                    let cx = centerLockTrajectory[si].x, cy = centerLockTrajectory[si].y
                     let dx = (centerX - cx) * Float(width), dy = (cy - centerY) * Float(height)
                     let tx = transforms[si].x, ty = transforms[si].y
                     print("帧\(si): 轨迹=(\(String(format:"%.4f",cx)),\(String(format:"%.4f",cy))) 期望dx=\(String(format:"%.1f",dx)) dy=\(String(format:"%.1f",dy)) 实际tx=\(String(format:"%.1f",tx)) ty=\(String(format:"%.1f",ty))")
@@ -1173,6 +1155,29 @@ class ImprovedStabilizer {
             return (sorted[middle - 1] + sorted[middle]) * 0.5
         }
         return sorted[middle]
+    }
+
+    static func centerFollowTransforms(
+        for trajectory: [(x: Float, y: Float)],
+        width: Int, height: Int, fps: Double, strength: Double
+    ) -> [(x: Float, y: Float)] {
+        var transforms = trajectory.map { point in
+            (x: (0.5 - point.x) * Float(width), y: (point.y - 0.5) * Float(height))
+        }
+        guard transforms.count > 1, strength < 1 else { return transforms }
+
+        // 首帧直接居中。目标移动后，最低强度每 0.25 秒消除一半跟随误差。
+        let halfLife = 0.25 * (1 - strength)
+        let blend = Float(-expm1(-log(2.0) / (fps * halfLife)))
+        for i in 1..<transforms.count {
+            let previous = transforms[i - 1]
+            let target = transforms[i]
+            transforms[i] = (
+                x: previous.x + blend * (target.x - previous.x),
+                y: previous.y + blend * (target.y - previous.y)
+            )
+        }
+        return transforms
     }
 
     private func smoothTransformSeries(
