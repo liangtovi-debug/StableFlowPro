@@ -4,6 +4,50 @@ import CoreGraphics
 @testable import StableFlow
 
 final class StabilizerTests: XCTestCase {
+    func testCenterFollowStrengthChangesResponseAndConvergesOnTheTarget() {
+        let start: (x: Float, y: Float) = (0.625, 0.625)
+        let end: (x: Float, y: Float) = (0.375, 0.375)
+        let trajectory = [start] + Array(repeating: end, count: 120)
+        func follow(_ strength: Double) -> [(x: Float, y: Float)] {
+            ImprovedStabilizer.centerFollowTransforms(
+                for: trajectory, width: 128, height: 64, fps: 30, strength: strength
+            )
+        }
+
+        let slow = follow(0)
+        let medium = follow(0.5)
+        let fast = follow(1)
+        for path in [slow, medium, fast] {
+            XCTAssertEqual(path.count, trajectory.count)
+            XCTAssertEqual(path[0].x, -16)
+            XCTAssertEqual(path[0].y, 8)
+            XCTAssertEqual(path[120].x, 16, accuracy: 0.001)
+            XCTAssertEqual(path[120].y, -8, accuracy: 0.001)
+        }
+        XCTAssertLessThan(slow[1].x, medium[1].x)
+        XCTAssertLessThan(medium[1].x, fast[1].x)
+        XCTAssertGreaterThan(slow[1].y, medium[1].y)
+        XCTAssertGreaterThan(medium[1].y, fast[1].y)
+        XCTAssertEqual(fast[1].x, 16)
+        XCTAssertEqual(fast[1].y, -8)
+    }
+
+    func testCenterFollowSpeedUsesElapsedTimeAcrossFrameRates() throws {
+        let origin: (x: Float, y: Float) = (0.5, 0.5)
+        let target: (x: Float, y: Float) = (0.75, 0.25)
+        for fps in [24, 30, 60] {
+            let halfSecond = Array(repeating: target, count: fps / 2)
+            let transforms = ImprovedStabilizer.centerFollowTransforms(
+                for: [origin] + halfSecond, width: 128, height: 64,
+                fps: Double(fps), strength: 0
+            )
+            // At minimum strength, half a second closes three quarters of the gap.
+            let last = try XCTUnwrap(transforms.last)
+            XCTAssertEqual(last.x, -24, accuracy: 0.001)
+            XCTAssertEqual(last.y, -12, accuracy: 0.001)
+        }
+    }
+
     func testTrimRangeUsesRequestedFractions() throws {
         let range = try XCTUnwrap(ImprovedStabilizer.makeClipTimeRange(
             duration: CMTime(value: 6000, timescale: 600), clipStart: 0.2, clipEnd: 0.8

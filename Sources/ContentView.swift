@@ -1135,7 +1135,7 @@ struct InspectorPanel: View {
                                             .font(.caption)
                                     }
                                     Slider(value: $vm.stabilizeStrength, in: 0...1)
-                                    Text(vm.trackerPoints.isEmpty ? "无跟踪框时控制普通防抖补偿。" : "有跟踪框时同时控制特征居中的跟随收敛。")
+                                    Text(vm.trackerPoints.isEmpty ? "无跟踪框时控制普通防抖补偿。" : "框选目标后，强度越高，画面跟随目标移动越快。")
                                         .font(.caption2)
                                         .foregroundColor(.secondary)
                                 }
